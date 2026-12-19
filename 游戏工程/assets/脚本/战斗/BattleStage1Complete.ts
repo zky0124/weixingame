@@ -1003,7 +1003,7 @@ export function computeCommercialLandscapeConfig(
 }
 
 /** v5.4 放射状科技树触控拖拽/捏合缩放视口变换与主城功能建筑单页签切换策略 */
-export type TownHubTabMode = 'tavern' | 'hospital' | 'training' | 'market' | 'all';
+export type TownHubTabMode = 'tavern' | 'hospital' | 'training' | 'market' | 'build' | 'all';
 
 export interface TechTreeViewBox {
   vx: number;
