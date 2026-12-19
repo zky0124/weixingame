@@ -31,9 +31,8 @@ assert.equal(settlement.upgradeError(),'定居点已是最高等级');assert(!se
 assert(BattleModel.load(settlement.save()));
 // 连续20回合通往定居点：不加资源、不靠广告；按实际费用招募/建造/修缮，首领战调整编队。
 // 回合之间留30秒整备（农田产出、野怪来袭均按真实规则结算），17–20回合攒定居点升级费。
-// 注意：21–32回合亡灵主线的数据已在上方校验（32场遭遇、无头骑士），但完整通关
-// 还需阶段1的英雄/训练/科技系统接入 BattleModel——幽魂与无头骑士护甲5，超出
-// 基础驻军最高攻击4点，研究塔（B007）也尚未有建造入口；本脚本只验证到定居点解锁。
+// 注意：本脚本验证到第20回合定居点解锁；21–32回合完整通关（英雄/训练/科技/首领技能）
+// 由 工具/验证32回合.cjs 覆盖。
 const m=new BattleModel();
 for(let round=1;round<=20;round++){
  if(round===2){assert(m.upgrade());assert(m.buildFarm());assert(m.build('hospital',{col:-4,row:-4}));}
