@@ -1,10 +1,12 @@
-import { _decorator, Component, Node, UITransform, Canvas, Camera, Color, Graphics, Label, Mask, view, screen, profiler, ResolutionPolicy, Layers, EventTouch, EventMouse, Vec3, sys, game, Game, BlockInputEvents } from 'cc';
-import { BattleModel, RULES, guardPost, PlotKind } from '../战斗/BattleModel';
+import { _decorator, Component, Node, UITransform, Canvas, Camera, Color, Graphics, Label, Mask, view, screen, profiler, ResolutionPolicy, Layers, EventTouch, EventMouse, Vec3, sys, game, Game, BlockInputEvents, AudioSource, AudioClip, resources } from 'cc';
+import { BattleModel, RULES, guardPost, PlotKind, PLOT_NAMES, HERO_KINDS, HeroKind, TRAINING_COST } from '../战斗/BattleModel';
 import { UNIT_DATA, unitData } from '../数据/UnitData';
 import { CityCell, DEFAULT_FARM, project, unproject, farmPlacementError, isHall, isRoad, inFarm } from '../城市/CityLayout';
 import { ENCOUNTERS, PLAYABLE_ROUNDS } from '../战斗/MonsterWaves';
 import { TOWN_NODES, FARM_LEVELS } from '../城市/TownDesign';
+import { TECHNOLOGIES } from '../城市/TechnologyData';
 import { BuildingArt, BuildingKind } from './BuildingArt';
+import { UnitArt, UnitVisualKey } from './UnitArt';
 import { MapViewport, MapPoint } from './MapViewport';
 
 const { ccclass } = _decorator;
@@ -24,11 +26,26 @@ export class BattleView extends Component {
   private cityPanel!: Node;
   private cityArt!: Graphics;
   private buildingArt!: BuildingArt;
+  private unitArt!: UnitArt;
+  private unitSprites = new Map<number, Node>();
+  private unitSpriteLayer!: Node;
   private cityHallImage!: Node;
   private cityFarmImage!: Node;
   private extraFarmImages: Node[] = [];
   private catalog!: Node;
   private catalogFeedback!:Label;
+  private catalogButtons:{kind:PlotKind;label:Label}[]=[];
+  private recruitButtons:{kind:string;label:Label}[]=[];
+  private heroButtons:{kind:HeroKind;label:Label}[]=[];
+  private trainButton!:Label;
+  private researchPanel!:Node;
+  private researchButtons:{id:string;label:Label}[]=[];
+  private researchFeedback!:Label;
+  private researchTitle!:Label;
+  private researchDesc='';
+  private bgm!:AudioSource;
+  private bgmClips:Partial<Record<number,AudioClip>>={};
+  private bgmRound=0;
   private roster!: Node;
   private rosterButtons: Label[] = [];
   private rosterFeedback!:Label;
@@ -81,14 +98,19 @@ export class BattleView extends Component {
         else this.model.message = '旧存档无效，已开启新旅程；不会读取不完整的战斗状态。';
       }
     } catch { this.storageFailed = true; }
+    this.bgm=this.node.addComponent(AudioSource);this.bgm.loop=true;
+    resources.load('音乐/哥布林之王',AudioClip,(err:Error|null,clip:AudioClip)=>{if(!err&&clip){this.bgmClips[16]=clip;this.updateBgm();}});
+    resources.load('音乐/无头骑士',AudioClip,(err:Error|null,clip:AudioClip)=>{if(!err&&clip){this.bgmClips[32]=clip;this.updateBgm();}});
     this.createScene();
     this.buildingArt = new BuildingArt(() => { if (this.isValid) this.refresh(); });
+    this.unitArt = new UnitArt(() => { if (this.isValid) this.refresh(); });
     game.on(Game.EVENT_HIDE, this.onHide, this);
     game.on(Game.EVENT_SHOW, this.onShow, this);
     this.refresh();
   }
   onDestroy(): void {
     this.buildingArt?.dispose();
+    this.unitArt?.dispose();
     this.persist();
     game.off(Game.EVENT_HIDE, this.onHide, this);
     game.off(Game.EVENT_SHOW, this.onShow, this);
@@ -142,6 +164,8 @@ export class BattleView extends Component {
     this.drawLandscape();
     this.battleHallImage = BuildingArt.createNode(this.battleWorld, '战场主城美术');
     this.units = this.graphics('战斗单位占位', this.battleWorld);
+    this.unitSpriteLayer = this.node2D('单位美术层', this.battleWorld, 0, 0);
+    this.units.node.setSiblingIndex(this.unitSpriteLayer.getSiblingIndex() + 1);
     this.battlefield = this.node2D('战场触控', this.canvas, 0, 0, 1200, 450);
     this.bindMapInput(this.battlefield, this.battleWorld, this.battleView, p => this.tapBattlefield(p));
     this.safeUi = this.node2D('安全区界面', this.canvas, 0, 0, 1280, 720);
@@ -149,7 +173,7 @@ export class BattleView extends Component {
     this.rect(header, -616, 244, 1232, 92, C.forest);
     this.hud = this.text(this.safeUi, '', 0, 294, 1160, 70, 32);
     this.battleTitle = this.node2D('战场标题', this.safeUi);
-    this.text(this.battleTitle, '蛮荒开拓 · 营地版本', -390, 218, 440, 40, 28, C.parchment);
+    this.text(this.battleTitle, '蛮荒开拓 · 32回合阶段1', -390, 218, 440, 40, 28, C.parchment);
     this.artStatus = this.text(this.battleTitle, '建筑美术加载中', 390, 218, 440, 40, 26, C.muted);
     const reset = this.node2D('战场视角归中', this.battleTitle, 0, 211, 210, 56);
     this.rect(reset.addComponent(Graphics), -105, -28, 210, 56, C.parchment);
@@ -157,13 +181,14 @@ export class BattleView extends Component {
     reset.on(Node.EventType.TOUCH_END, (e: EventTouch) => { e.propagationStopped = true; if (this.battleView.active) return; this.battleView.reset(); this.applyMapViews(); });
     this.hint = this.text(this.safeUi, '', 0, -211, 1150, 76, 29, C.white);
     this.battleBar = this.node2D('战场操作栏', this.safeUi);
-    this.button(this.battleBar, '进入主城', -463, -292, 260, () => { this.cityOpen = true; });
-    this.button(this.battleBar, '部队 · 招募', -170, -292, 290, () => { this.rosterSelected=0; this.roster.active=true; });
-    this.button(this.battleBar, '设置', 123, -292, 180, () => { this.modal.active = true; });
-    this.roundButton = this.button(this.battleBar, '迎敌', 443, -292, 300, () => {
+    this.button(this.battleBar, '进入主城', -500, -292, 230, () => { this.cityOpen = true; });
+    this.button(this.battleBar, '部队 · 招募', -255, -292, 260, () => { this.rosterSelected=0; this.roster.active=true; });
+    this.button(this.battleBar, '科技研究', -10, -292, 230, () => { this.researchPanel.active=true; });
+    this.button(this.battleBar, '设置', 205, -292, 170, () => { this.modal.active = true; });
+    this.roundButton = this.button(this.battleBar, '迎敌', 450, -292, 280, () => {
       if (this.model.state.phase === 'defeat') this.model.retry(); else this.model.startRound();
     }, true);
-    this.createCity(); this.createCampPanels(); this.createSettings();
+    this.createCity(); this.createCampPanels(); this.createResearchPanel(); this.createSettings();
     this.portrait = this.node2D('请横屏', this.canvas, 0, 0, 1280, 720);
     const pg = this.portrait.addComponent(Graphics); this.rect(pg, -640, -360, 1280, 720, C.forest, 0);
     this.portrait.addComponent(BlockInputEvents);
@@ -221,48 +246,93 @@ export class BattleView extends Component {
       const plot=this.model.plots.find(p=>p.id===this.selectedPlot);
       if(!plot){if(!this.model.repairCity())this.model.message=this.model.activeCombat?'交战期间不能修缮城池。':this.model.repairCost?'修缮需要'+this.model.repairCost+'铜币。':'城池耐久已满。';return;}
       if(plot.kind==='farm'){
-        if(!this.model.upgradeFarm(plot.id))this.model.message='二级农田需要小型营地和30铜币；营地版本最高二级。';
+        if(!this.model.upgradeFarm(plot.id))this.model.message='二级农田需小型营地+30铜，三级需定居点+120铜。';
       }else if(plot.kind==='hospital')this.hospital.active=true;
-      else if(!this.model.recruit(plot.kind==='militiaCamp'?'militia':'archer'))this.model.message='招募需要铜币、部队空位且城池尚未失守。可在部队界面调整驻军。';
+      else if(plot.kind==='researchTower')this.researchPanel.active=true;
+      else if(plot.kind==='tavern'||plot.kind==='trainingCamp'){this.rosterSelected=0;this.roster.active=true;}
+      else if(plot.kind==='mageTower')this.model.recruit('mage');
+      else this.model.recruit(plot.kind==='militiaCamp'?'militia':'archer');
     }, true);
     this.cityFeedback = this.text(this.cityPanel, '', 0, -278, 1200, 42, 28);
     this.cityPanel.active = false;
   }
   private createCampPanels():void {
-    this.catalog=this.node2D('建设目录',this.safeUi,0,0,1200,480);this.catalog.addComponent(BlockInputEvents);
-    this.rect(this.catalog.addComponent(Graphics),-600,-240,1200,480,C.forest,20);
-    this.text(this.catalog,'选择建筑 · 预览网格后确认建设',0,170,1000,70,36);
-    const choices:[PlotKind,string,number,number][]=[['farm','农田 · 5铜',-280,80],['hospital','医院 · 15铜',280,80],['militiaCamp','民兵营 · 25铜',-280,-25],['archerCamp','弓手营 · 25铜',280,-25]];
-    for(const [kind,label,x,y]of choices)this.button(this.catalog,label,x,y,500,()=>{
-      const error=this.model.buildingError(kind);if(error){this.model.message=error;return;}
-      this.selectedBuild=kind;this.farmSelected=true;this.farmCandidate={...DEFAULT_FARM};this.catalog.active=false;
-      this.model.message='请选择空地：绿色可建，红色受阻，确认前不扣费。';
+    this.catalog=this.node2D('建设目录',this.safeUi,0,0,1200,620);this.catalog.addComponent(BlockInputEvents);
+    this.rect(this.catalog.addComponent(Graphics),-600,-310,1200,620,C.forest,20);
+    this.text(this.catalog,'选择建筑 · 预览网格后确认建设',0,260,1000,70,36);
+    const choices:PlotKind[]=['farm','hospital','militiaCamp','archerCamp','tavern','researchTower','trainingCamp','mageTower'];
+    choices.forEach((kind,i)=>{
+      const x=i%2===0?-280:280,y=170-Math.floor(i/2)*95;
+      const label=this.button(this.catalog,PLOT_NAMES[kind],x,y,500,()=>{
+        const error=this.model.buildingError(kind);if(error){this.model.message=error;return;}
+        this.selectedBuild=kind;this.farmSelected=true;this.farmCandidate={...DEFAULT_FARM};this.catalog.active=false;
+        this.model.message='请选择空地：绿色可建，红色受阻，确认前不扣费。';
+      });
+      this.catalogButtons.push({kind,label});
     });
-    this.catalogFeedback=this.text(this.catalog,'',0,-110,1080,70,25,C.parchment);
-    this.button(this.catalog,'返回建设',0,-190,360,()=>{this.catalog.active=false;});this.catalog.active=false;
-    this.roster=this.node2D('驻军名册',this.safeUi,0,0,1200,600);this.roster.addComponent(BlockInputEvents);
-    this.rect(this.roster.addComponent(Graphics),-600,-300,1200,600,C.forest,20);
-    this.text(this.roster,'驻军名册 · 整备时连续点同一士兵可确认遣散',0,250,1120,60,30);
-    for(let i=0;i<8;i++)this.rosterButtons.push(this.button(this.roster,'空位',-435+(i%4)*290,145-Math.floor(i/4)*110,270,()=>{
+    this.catalogFeedback=this.text(this.catalog,'',0,-185,1080,70,25,C.parchment);
+    this.button(this.catalog,'返回建设',0,-260,360,()=>{this.catalog.active=false;});this.catalog.active=false;
+    this.roster=this.node2D('驻军名册',this.safeUi,0,0,1200,700);this.roster.addComponent(BlockInputEvents);
+    this.rect(this.roster.addComponent(Graphics),-600,-350,1200,700,C.forest,20);
+    this.text(this.roster,'驻军名册 · 点士兵选中，再点确认遣散；训练按钮升级选中士兵',0,315,1120,60,30);
+    for(let i=0;i<10;i++)this.rosterButtons.push(this.button(this.roster,'空位',-460+(i%5)*230,225-Math.floor(i/5)*95,215,()=>{
       const unit=this.model.guards[i];if(!unit)return;
       if(this.model.activeCombat){this.model.message='交战期间不能遣散驻军。';return;}
       if(this.rosterSelected===unit.id){this.model.dismiss(unit.id);this.rosterSelected=0;}
-      else{this.rosterSelected=unit.id;this.model.message='再次点击确认遣散'+unitData(unit.kind).name+'，不退招募费。';}
+      else{this.rosterSelected=unit.id;this.model.message='已选中'+unitData(unit.kind).name+'：可训练进阶，再次点击确认遣散（英雄不可遣散）。';}
     }));
-    this.button(this.roster,'护卫 · 1铜',-380,-95,330,()=>{if(!this.model.recruit())this.model.message='招募需要铜币与空余名额。';});
-    this.button(this.roster,'民兵 · 8铜',0,-95,330,()=>{if(!this.model.recruit('militia'))this.model.message='需要民兵营、8铜币与空余名额。';});
-    this.button(this.roster,'弓箭手 · 10铜',380,-95,330,()=>{if(!this.model.recruit('archer'))this.model.message='需要弓手营、10铜币与空余名额。';});
-    this.rosterFeedback=this.text(this.roster,'阵亡不会自动补员；存活士兵保留血量。遣散确认不返还招募费。',0,-185,1100,55,25,C.parchment);
-    this.button(this.roster,'返回游戏',0,-250,360,()=>{this.roster.active=false;this.rosterSelected=0;});this.roster.active=false;
+    const recruitRow:(string)[]=['guard','militia','archer','medic','mage'];
+    recruitRow.forEach((kind,i)=>{
+      const label=this.button(this.roster,unitData(kind as never).name,-460+i*230,35,215,()=>{this.model.recruit(kind as never);});
+      this.recruitButtons.push({kind,label});
+    });
+    const veteranRow:(string)[]=['veteranMilitia','veteranArcher','guardCaptain'];
+    veteranRow.forEach((kind,i)=>{
+      const label=this.button(this.roster,unitData(kind as never).name,-460+i*230,-60,215,()=>{this.model.recruit(kind as never);});
+      this.recruitButtons.push({kind,label});
+    });
+    this.trainButton=this.button(this.roster,'训练选中 · '+TRAINING_COST+'铜',230,-60,430,()=>{this.model.trainUnit(this.rosterSelected);},true);
+    HERO_KINDS.forEach((kind,i)=>{
+      const label=this.button(this.roster,unitData(kind).name,-330+i*330,-155,300,()=>{this.model.recruitHero(kind);},true);
+      this.heroButtons.push({kind,label});
+    });
+    this.rosterFeedback=this.text(this.roster,'阵亡不会自动补员；存活士兵保留血量。遣散不返还招募费。',0,-230,1100,55,25,C.parchment);
+    this.button(this.roster,'返回游戏',0,-305,360,()=>{this.roster.active=false;this.rosterSelected=0;});this.roster.active=false;
     this.hospital=this.node2D('医院治疗',this.safeUi,0,0,1200,600);this.hospital.addComponent(BlockInputEvents);
     this.rect(this.hospital.addComponent(Graphics),-600,-300,1200,600,C.forest,20);
     this.hospitalTitle=this.text(this.hospital,'医院',0,250,1120,60,32);
-    for(let i=0;i<8;i++)this.hospitalPatients.push(this.button(this.hospital,'空位',-435+(i%4)*290,145-Math.floor(i/4)*110,270,()=>{
+    for(let i=0;i<10;i++)this.hospitalPatients.push(this.button(this.hospital,'空位',-460+(i%5)*230,145-Math.floor(i/5)*110,215,()=>{
       const patient=this.model.guards[i];if(patient)this.model.treat(patient.id);
     }));
     this.hospitalAll=this.button(this.hospital,'全队治疗',0,-95,520,()=>{this.model.treat();},true);
     this.hospitalFeedback=this.text(this.hospital,'',0,-177,1120,80,26,C.parchment);
     this.button(this.hospital,'返回城内',0,-250,360,()=>{this.hospital.active=false;});this.hospital.active=false;
+  }
+  private createResearchPanel():void {
+    this.researchPanel=this.node2D('科技研究',this.safeUi,0,0,1240,720);this.researchPanel.addComponent(BlockInputEvents);
+    this.rect(this.researchPanel.addComponent(Graphics),-620,-360,1240,720,C.forest,20);
+    this.researchTitle=this.text(this.researchPanel,'科技研究',0,325,1120,60,34);
+    TECHNOLOGIES.forEach((tech,i)=>{
+      const x=-380+(i%3)*380,y=262-Math.floor(i/3)*88;
+      const label=this.button(this.researchPanel,tech.name,x,y,360,()=>{
+        const error=this.model.researchError(tech.id);
+        this.researchDesc=tech.description;
+        if(error)this.model.message=error;
+        else{this.model.researchTechnology(tech.id);this.model.message=tech.name+' 已研发至 Lv'+(this.model.state.technologies?.[tech.id]??0)+'。';}
+      });
+      this.researchButtons.push({id:tech.id,label});
+    });
+    this.researchFeedback=this.text(this.researchPanel,'',0,-250,1120,70,25,C.parchment);
+    this.button(this.researchPanel,'返回游戏',0,-315,360,()=>{this.researchPanel.active=false;});
+    this.researchPanel.active=false;
+  }
+  private updateBgm():void {
+    if(!this.bgm)return;
+    const s=this.model.state;
+    const want=s.phase==='battle'&&(s.round===16||s.round===32)?s.round:0;
+    if(want===this.bgmRound)return;
+    if(want&&this.bgmClips[want]){this.bgm.clip=this.bgmClips[want]!;this.bgm.loop=true;this.bgm.play();this.bgmRound=want;}
+    else if(!want){this.bgm.stop();this.bgmRound=0;}
   }
   private cityPoint(col: number, row: number): { x: number; y: number } {
     const p = project(col, row);
@@ -297,7 +367,7 @@ export class BattleView extends Component {
     const g = this.cityArt, s = this.model.state;
     const p = this.cityPoint(0, 0), h = s.cityLevel ? 58 : 39;
     const local = (x: number, y: number) => ({ x: p.x + x, y: p.y + y });
-    if (s.cityLevel<2 && this.buildingArt?.has(s.cityLevel ? 'house' : 'shelter')) {
+    if (this.buildingArt?.has((['shelter','house','camp','settlement'] as BuildingKind[])[s.cityLevel])) {
       this.ellipse(g, p.x + 4, p.y - 4, 84, 29, '#587143');
       if (this.citySelection === 'hall' && !this.farmSelected) this.cityPoly([local(0, -44), local(88, 0), local(0, 44), local(-88, 0)], '#ffffff00', '#eed396');
       return;
@@ -341,9 +411,13 @@ export class BattleView extends Component {
       if(plot.kind==='farm')this.drawCityFarm(plot);
       else{
         this.cityPoly([this.cityPoint(plot.col,plot.row),this.cityPoint(plot.col+2,plot.row),this.cityPoint(plot.col+2,plot.row+2),this.cityPoint(plot.col,plot.row+2)],'#aa9671','#e0ce9f');
-        this.rect(g,p.x-34,p.y,68,40,plot.kind==='hospital'?'#dbd6b7':plot.kind==='archerCamp'?'#526c83':'#926e4a',3);
-        this.cityPoly([{x:p.x-44,y:p.y+35},{x:p.x,y:p.y+75},{x:p.x+44,y:p.y+35}],plot.kind==='hospital'?'#518a76':plot.kind==='archerCamp'?'#466785':'#9b6146');
+        const bodyColor:Record<string,string>={hospital:'#dbd6b7',archerCamp:'#526c83',militiaCamp:'#926e4a',tavern:'#b08954',researchTower:'#7a6aa8',trainingCamp:'#8a6a48',mageTower:'#5d6fb0'};
+        const roofColor:Record<string,string>={hospital:'#518a76',archerCamp:'#466785',militiaCamp:'#9b6146',tavern:'#a04a3a',researchTower:'#55477d',trainingCamp:'#7a5230',mageTower:'#3d4a85'};
+        this.rect(g,p.x-34,p.y,68,40,bodyColor[plot.kind]??'#926e4a',3);
+        this.cityPoly([{x:p.x-44,y:p.y+35},{x:p.x,y:p.y+75},{x:p.x+44,y:p.y+35}],roofColor[plot.kind]??'#9b6146');
         if(plot.kind==='hospital'){this.line(g,p.x-12,p.y+22,p.x+12,p.y+22,'#326d63',6);this.line(g,p.x,p.y+10,p.x,p.y+34,'#326d63',6);}
+        else if(plot.kind==='researchTower'||plot.kind==='mageTower'){this.line(g,p.x,p.y+8,p.x,p.y+52,'#e6ddff',4);this.ellipse(g,p.x,p.y+58,7,7,'#cdbcf5');}
+        else if(plot.kind==='tavern'){this.rect(g,p.x-10,p.y+14,20,18,'#f0dfb6',2);}
         else this.line(g,p.x-8,p.y+18,p.x+15,p.y+48,'#eddaa3',4);
         if(plot.kind==='archerCamp'){g.strokeColor=new Color(C.gold);g.lineWidth=3;g.arc(p.x+8,p.y+32,16,-1.2,1.2,false);g.stroke();}
       }
@@ -355,7 +429,7 @@ export class BattleView extends Component {
       if(!invalid&&this.selectedBuild==='farm')this.drawCityFarm(this.farmCandidate,true);
     }
     if(this.buildingArt){
-      const hall=this.cityPoint(0,0);this.buildingArt.show(this.cityHallImage,s.cityLevel?'house':'shelter',hall.x,hall.y,184,s.cityLevel<2);
+      const hall=this.cityPoint(0,0);this.buildingArt.show(this.cityHallImage,(['shelter','house','camp','settlement'] as BuildingKind[])[s.cityLevel],hall.x,hall.y,184,true);
       const farms=plots.filter(p=>p.kind==='farm');
       while(this.extraFarmImages.length<farms.length)this.extraFarmImages.push(BuildingArt.createNode(this.cityHallImage.parent!,'农田美术'+this.extraFarmImages.length));
       this.cityFarmImage.active=false;
@@ -372,7 +446,7 @@ export class BattleView extends Component {
     this.text(this.modal, '进度自动保存在当前设备/浏览器。关闭期间不产生离线收益。\n设置打开时战斗继续，清空重开会删除本地试玩进度。', 0, 45, 1060, 150, 32);
     this.button(this.modal, '保存并返回', -270, -135, 380, () => { this.modal.active = false; });
     this.button(this.modal, '确认清空并重开', 270, -135, 420, () => {
-      this.catalog.active=false;this.roster.active=false;this.hospital.active=false;this.selectedPlot=0;this.model = new BattleModel(); this.cityOpen = false; this.modal.active = false; this.selected = 0;
+      this.catalog.active=false;this.roster.active=false;this.hospital.active=false;this.researchPanel.active=false;this.bgmRound=0;this.bgm?.stop();this.selectedPlot=0;this.model = new BattleModel(); this.cityOpen = false; this.modal.active = false; this.selected = 0;
     });
     this.modal.active = false;
   }
@@ -382,7 +456,7 @@ export class BattleView extends Component {
       return input.getComponent(UITransform)!.convertToNodeSpaceAR(new Vec3(p.x - 640, p.y - 360));
     };
     input.on(Node.EventType.TOUCH_START, (e: EventTouch) => {
-      if (this.modal?.active || this.portrait?.active || this.catalog?.active || this.roster?.active || this.hospital?.active) return;
+      if (this.modal?.active || this.portrait?.active || this.catalog?.active || this.roster?.active || this.hospital?.active || this.researchPanel?.active) return;
       e.propagationStopped = true;
       camera.begin(e.getID() ?? 0, local(e));
     });
@@ -402,7 +476,7 @@ export class BattleView extends Component {
     input.on(Node.EventType.TOUCH_END, (e: EventTouch) => end(e, false));
     input.on(Node.EventType.TOUCH_CANCEL, (e: EventTouch) => end(e, true));
     input.on(Node.EventType.MOUSE_WHEEL, (e: EventMouse) => {
-      if (this.modal?.active || this.portrait?.active || this.catalog?.active || this.roster?.active || this.hospital?.active) return;
+      if (this.modal?.active || this.portrait?.active || this.catalog?.active || this.roster?.active || this.hospital?.active || this.researchPanel?.active) return;
       e.propagationStopped = true;
       camera.zoomAt(local(e), Math.exp(Math.max(-0.25, Math.min(0.25, e.getScrollY() / 2400))));
       this.selected = 0; this.lastTap = 0; this.applyMapViews();
@@ -449,9 +523,9 @@ export class BattleView extends Component {
   }
   private drawActors(): void {
     const g = this.units; g.clear(); const s = this.model.state;
-    const building: BuildingKind = s.cityLevel ? 'house' : 'shelter';
-    this.buildingArt?.show(this.battleHallImage, building, 0, 0, 150, !this.cityOpen && s.cityLevel<2);
-    if (s.cityLevel>=2 || !this.buildingArt?.has(building)) {
+    const building: BuildingKind = (['shelter','house','camp','settlement'] as BuildingKind[])[s.cityLevel];
+    this.buildingArt?.show(this.battleHallImage, building, 0, 0, 150, !this.cityOpen);
+    if (!this.buildingArt?.has(building)) {
       this.ellipse(g, 0, -24, 86, 41, '#53653e');
       this.rect(g, -62, -22, 124, 88, s.cityLevel ? '#b8a879' : '#91774d', 3);
       this.rect(g, -22, -22, 35, 49, '#3c392a', 2);
@@ -477,8 +551,22 @@ export class BattleView extends Component {
         g.ellipse(x, y - 4, 24, 14); g.stroke();
       }
       const bob = u.swing > 0 ? 4 : 0;
-      this.line(g, x - 5, y, x - 8 + stride, ground - 7, '#352f29', 6); this.line(g, x + 4, y, x + 7 - stride, ground - 7, '#352f29', 6);
-      this.rect(g, x - 11, y - 2, 22, 24, u.flash > 0 ? '#fff0bb' : ally ? (u.kind==='archer'?'#537d53':u.kind==='militia'?'#9b744e':'#3b6178') : unitData(u.kind).faction==='undead'?'#585464':'#67543b', 5);
+      const isHero=(HERO_KINDS as readonly string[]).includes(u.kind);
+      const big=u.kind==='headlessKnight'||u.kind==='goblinBoss'||u.kind==='skeletonGeneral';
+      if(u.kind==='headlessKnight'){g.strokeColor=new Color('#9a6ad0');g.lineWidth=3;g.ellipse(x,ground-4,200,165);g.stroke();}
+      const sprited=!!this.unitArt?.has(u.kind as UnitVisualKey);
+      if(sprited){
+        let sn=this.unitSprites.get(u.id);
+        if(!sn){sn=UnitArt.createNode(this.unitSpriteLayer,'单位美术'+u.id);this.unitSprites.set(u.id,sn);}
+        sn.active=!this.cityOpen;
+        this.unitArt.show(sn,u.kind as UnitVisualKey,x,ground-8,!ally,u.flash>0,u.swing>0?'attack':(returning||this.model.activeCombat)?'walk':'idle');
+      } else {
+        const sn=this.unitSprites.get(u.id); if(sn)sn.active=false;
+      }
+      if(isHero)this.rect(g,x-15,y-6,30,34,C.gold,6);
+      if(!sprited){ this.line(g, x - 5, y, x - 8 + stride, ground - 7, '#352f29', 6); this.line(g, x + 4, y, x + 7 - stride, ground - 7, '#352f29', 6);
+      const allyColor:Record<string,string>={archer:'#537d53',veteranArcher:'#3f6b4a',militia:'#9b744e',veteranMilitia:'#7d5a38',mage:'#6a5aa8',medic:'#b8c8a8',ron:'#8a4a3a',ailin:'#4a7a5a',frog:'#5a8a4a',guardCaptain:'#2f4f68'};
+      this.rect(g, x - (big?16:11), y - 2, big?32:22, big?34:24, u.flash > 0 ? '#fff0bb' : ally ? (allyColor[u.kind]??'#3b6178') : unitData(u.kind).faction==='undead'?'#585464':'#67543b', 5);
       this.ellipse(g, x, y + 26, 12, 12, ally ? '#d4b48a' : unitData(u.kind).faction==='undead'?'#d6d5c0':'#a8bd65');
       if (ally && u.kind!=='archer') {
         this.rect(g, x - 13, y + 31, 26, 8, '#aeb7b1', 3);
@@ -488,43 +576,71 @@ export class BattleView extends Component {
       }
       this.line(g,x+12,y+6,x+18+bob,y+(u.kind==='militia'?48:29)+bob,'#d6d1ad',4);
       if(unitData(u.kind).range>1){g.strokeColor=new Color(C.gold);g.lineWidth=3;g.arc(x+18,y+17,15,-1.4,1.4,false);g.stroke();if(u.swing>0){const target=s.units.find(t=>t.id===u.target);if(target)this.line(g,x+20,y+20,target.x*40,target.y*33+20,unitData(u.kind).type==='magic'?'#b898ed':'#e2d3a5',2);}}
-      if(u.kind==='goblinBoss'){this.rect(g,x-12,y+33,24,10,C.gold,1);}
+      if(u.kind==='goblinBoss'){this.rect(g,x-12,y+33,24,10,C.gold,1);} }
       if(unitData(u.kind).job==='盾卫')this.rect(g,x-22,y,14,30,'#927e56',3);
       if(unitData(u.kind).job==='辅助')this.line(g,x-5,y+12,x+5,y+12,'#b5e3a3',4);
       this.rect(g, x - 18, y + 45, 36, 6, C.ink, 2);
       this.rect(g, x - 17, y + 46, 34 * u.hp / UNIT_DATA[u.kind].hp, 4, ally ? '#a6d58b' : '#e69c72', 1);
+      if((u.shield??0)>0)this.rect(g,x-17,y+52,34*Math.min(1,(u.shield??0)/50),3,'#e8f2ff',1);
+      if(u.fearedUntil&&s.elapsed<u.fearedUntil)this.ellipse(g,x,y+58,5,5,'#b07ad8');
       if (u.swing > 0) this.line(g, x + 15, y + 16, x + 30, y + 28, '#ffe9a4', 4);
     }
+    const aliveIds=new Set(s.units.map(u=>u.id));
+    for(const [id,sn] of this.unitSprites) if(!aliveIds.has(id)) sn.active=false;
+    this.unitSpriteLayer.active=!this.cityOpen;
   }
   private refresh(): void {
     const s = this.model.state;
-    const status = { ready: '整备', battle: '交战', victory: '已守住', defeat: '城池失守', complete: '原型完成' }[s.phase];
+    const status = { ready: '整备', battle: '交战', victory: '已守住', defeat: '城池失守', complete: '阶段1完成' }[s.phase];
     const value = `城池 ${Math.ceil(s.cityHp)}/${this.model.maxCityHp}     铜币 ${s.coins}     ${this.model.research.towerBuilt?'研究点 '+this.model.research.points:'研究未解锁'}     第 ${s.round}/${PLAYABLE_ROUNDS} 回合 · ${status}     驻军 ${this.model.guards.length}/${this.model.armyCapacity}`;
     if (value !== this.lastHud) { this.hud.string = value; this.lastHud = value; }
-    this.hud.node.active=!this.hospital.active&&!this.roster.active;
+    this.hud.node.active=!this.hospital.active&&!this.roster.active&&!this.researchPanel.active;
     this.cityFeedback.node.active=!this.hospital.active;
     this.hint.string = this.storageFailed ? '当前无法保存，请勿依赖重开恢复。' : this.model.message;
-    this.artStatus.string = this.buildingArt?.hasFailures ? '建筑加载失败 · 暂用占位图' : this.buildingArt?.loadedCount === 3 ? '角色/营地/功能建筑占位' : '建筑美术加载中';
-    this.roundButton.string = s.phase === 'battle' ? `交战中 · 敌人${this.model.enemies.length}` : s.phase === 'defeat' ? '免费回到战前' : s.phase === 'complete' ? '营地路线已完成' : s.round === 0 ? '开始首战' : '迎敌 · 下一回合';
+    this.artStatus.string = this.buildingArt?.settled ? (this.buildingArt.hasFailures ? '部分建筑加载失败 · 暂用占位图' : '建筑美术已加载') : '建筑美术加载中';
+    this.roundButton.string = s.phase === 'battle' ? `交战中 · 敌人${this.model.enemies.length}` : s.phase === 'defeat' ? '免费回到战前' : s.phase === 'complete' ? '32回合已完成' : s.round === 0 ? '开始首战' : '迎敌 · 下一回合';
     this.cityPanel.active = this.cityOpen;
     this.art.node.active = !this.cityOpen; this.units.node.active = !this.cityOpen;
     this.battlefield.active = !this.cityOpen; this.battleTitle.active = !this.cityOpen;
     this.battleBar.active = !this.cityOpen; this.hint.node.active = !this.cityOpen;
     const plot=this.model.plots.find(p=>p.id===this.selectedPlot);
-    const names={farm:'农田',militiaCamp:'民兵营',archerCamp:'弓手营',hospital:'医院'};
     const income=plot?.kind==='farm'?FARM_LEVELS[plot.level-1]:null;
-    this.cityInfo.string=this.farmSelected?`${names[this.selectedBuild]} · 占地2×2\n位置 ${this.farmCandidate.col},${this.farmCandidate.row}\n${this.model.placementError(this.farmCandidate)||'可建，等待确认'}`:plot?`${names[plot.kind]} · ${plot.level}级\n${income?`每10秒＋${income.passive}铜，迎敌另＋${income.round}铜`:plot.kind==='hospital'?'战后付费治疗存活部队':plot.kind==='militiaCamp'?'招募民兵 · 8铜':'招募弓箭手 · 10铜'}\n位置 ${plot.col},${plot.row}`:`${this.model.townName}\n耐久 ${Math.ceil(s.cityHp)}/${this.model.maxCityHp} · 驻军 ${this.model.guards.length}/${this.model.armyCapacity}\n农田 ${this.model.plots.filter(p=>p.kind==='farm').length}/${this.model.farmCapacity}`;
-    this.upgradeLabel.string=s.cityLevel>=2?'小型营地已建成':s.cityLevel===0?'升级房屋 · 30铜':'升级营地 · 180铜';
+    const plotDesc=(kind:PlotKind):string=>kind==='hospital'?'战后付费治疗存活部队':kind==='researchTower'?`研究点 ${this.model.research.points} · 每30秒+1，迎敌+5`:kind==='tavern'?'招募/复活英雄':kind==='trainingCamp'?'训练士兵进阶（需科技）':kind==='mageTower'?'招募魔法师 · 70铜':kind==='militiaCamp'?'招募民兵 · 8铜':'招募弓箭手 · 10铜';
+    this.cityInfo.string=this.farmSelected?`${PLOT_NAMES[this.selectedBuild]} · 占地2×2\n位置 ${this.farmCandidate.col},${this.farmCandidate.row}\n${this.model.placementError(this.farmCandidate)||'可建，等待确认'}`:plot?`${PLOT_NAMES[plot.kind]} · ${plot.level}级\n${income?`每10秒＋${income.passive}铜，迎敌另＋${income.round}铜`:plotDesc(plot.kind)}\n位置 ${plot.col},${plot.row}`:`${this.model.townName}\n耐久 ${Math.ceil(s.cityHp)}/${this.model.maxCityHp} · 驻军 ${this.model.guards.length}/${this.model.armyCapacity}\n农田 ${this.model.plots.filter(p=>p.kind==='farm').length}/${this.model.farmCapacity}`;
+    this.upgradeLabel.string=s.cityLevel>=3?'定居点已建成':s.cityLevel===2?'升级定居点 · 900铜':s.cityLevel===0?'升级房屋 · 30铜':'升级营地 · 180铜';
     this.farmChoice.string='建造目录';
-    this.buildLabel.string=this.farmSelected?`确认建设 · ${this.model.buildingCost(this.selectedBuild)}铜`:plot?.kind==='farm'?(plot.level>=2?'农田已达二级':'农田升级 · 30铜'):plot?(plot.kind==='hospital'?'进入医院':plot.kind==='militiaCamp'?'招募民兵 · 8铜':'招募弓手 · 10铜'):`修缮城池 · ${this.model.repairCost}铜`;
+    this.buildLabel.string=this.farmSelected?`确认建设 · ${this.model.buildingCost(this.selectedBuild)}铜`:plot?.kind==='farm'?(plot.level>=3?'农田已达三级':plot.level===2?'农田升级 · 120铜':'农田升级 · 30铜'):plot?(plot.kind==='hospital'?'进入医院':plot.kind==='researchTower'?'打开研究':plot.kind==='tavern'?'英雄招募':plot.kind==='trainingCamp'?'训练士兵':plot.kind==='mageTower'?'招募魔法师 · 70铜':plot.kind==='militiaCamp'?'招募民兵 · 8铜':'招募弓手 · 10铜'):`修缮城池 · ${this.model.repairCost}铜`;
     for(let i=0;i<this.hospitalPatients.length;i++){const u=this.model.guards[i];this.hospitalPatients[i].string=u?`${unitData(u.kind).name} ${Math.ceil(u.hp)}/${unitData(u.kind).hp}\n${this.model.treatmentCost(u.id)?'治疗 · '+this.model.treatmentCost(u.id)+'铜':'健康'}`:'空余驻军位';}
     this.hospitalAll.string='全队治疗 · '+this.model.treatmentCost()+'铜';
     this.hospitalTitle.string='医院 · 铜币 '+s.coins+' · 点士兵或全队治疗';
     this.catalogFeedback.string=this.model.message;
+    for(const b of this.catalogButtons){
+      const built=b.kind!=='farm'&&this.model.plots.some(p=>p.kind===b.kind);
+      const err=this.model.buildingError(b.kind);
+      b.label.string=`${PLOT_NAMES[b.kind]} · ${this.model.buildingCost(b.kind)}铜${built?' · 已建':err?' · 未解锁':''}`;
+    }
     this.hospitalFeedback.string=this.model.activeCombat?'城外正在交战，暂时无法治疗。':this.model.message+'\n每20点缺失生命收1铜，全队合并取整。';
     this.rosterFeedback.string=this.model.message;
-    for(let i=0;i<this.rosterButtons.length;i++){const u=this.model.guards[i];this.rosterButtons[i].string=u?`${this.rosterSelected===u.id?'确认遣散：':''}${unitData(u.kind).name}\n血量 ${Math.ceil(u.hp)}/${unitData(u.kind).hp}`:i>=this.model.armyCapacity?'驻军位尚未开放':'空余驻军位';}
-
+    for(let i=0;i<this.rosterButtons.length;i++){const u=this.model.guards[i];this.rosterButtons[i].string=u?`${this.rosterSelected===u.id?'选中：':''}${unitData(u.kind).name}\n血量 ${Math.ceil(u.hp)}/${unitData(u.kind).hp}`:i>=this.model.armyCapacity?'驻军位尚未开放':'空余驻军位';}
+    for(const b of this.recruitButtons){
+      const data=unitData(b.kind as never);
+      const rerr=this.model.recruitError(b.kind as never); b.label.string=`${data.name} · ${data.cost}铜${rerr?(rerr.includes('驻军已满')?' · 驻军已满':rerr.includes('铜币')?' · 铜币不足':' · 未解锁'):''}`;
+    }
+    for(const b of this.heroButtons){
+      const h=this.model.heroes[b.kind];
+      b.label.string=this.model.guards.some(u=>u.kind===b.kind)?`${unitData(b.kind).name} · 在阵`:h.unlocked?`${unitData(b.kind).name} · 复活 ${this.model.heroCost(b.kind)}铜`:`${unitData(b.kind).name} · 招募 ${this.model.heroCost(b.kind)}铜`;
+    }
+    const selectedUnit=this.model.guards.find(u=>u.id===this.rosterSelected);
+    this.trainButton.string=selectedUnit?`训练${unitData(selectedUnit.kind).name} · ${TRAINING_COST}铜`:`训练选中 · ${TRAINING_COST}铜`;
+    this.researchTitle.string=`科技研究 · 研究点 ${this.model.research.points} · 铜币 ${s.coins}${this.model.research.towerBuilt?'':' · 未建研究塔'}`;
+    for(const b of this.researchButtons){
+      const tech=TECHNOLOGIES.find(x=>x.id===b.id)!;
+      const lv=s.technologies?.[tech.id]??0;
+      const err=this.model.researchError(tech.id);
+      b.label.string=`${tech.name} Lv${lv}/${tech.maxLevel} · ${tech.pointCost}点${tech.coinCost?'+'+tech.coinCost+'铜':''}${lv>=tech.maxLevel?' · 满级':err?' · 未解锁':''}`;
+    }
+    this.researchFeedback.string=this.model.message+(this.researchDesc?'\n'+this.researchDesc:'');
+    this.updateBgm();
     this.applyMapViews();
     this.cityFeedback.string = s.phase === 'battle' ? `城外正在交战！耐久 ${Math.ceil(s.cityHp)}/${this.model.maxCityHp}，可随时返回。` : this.storageFailed ? '当前无法保存，请勿依赖重开恢复。' : this.model.message;
     if (s.phase === 'defeat') this.cityFeedback.string = '城池已失守！返回战场可免费回到战前。';

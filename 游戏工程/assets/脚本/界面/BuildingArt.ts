@@ -43,6 +43,7 @@ export class BuildingArt {
   }
 
   get loadedCount(): number { return Object.keys(this.frames).length; }
+  get settled(): boolean { return this.loadedCount + this.failed.size >= Object.keys(SOURCES).length; }
   get hasFailures(): boolean { return this.failed.size > 0; }
   has(kind: BuildingKind): boolean { return !!this.frames[kind]; }
   dispose(): void { this.alive = false; }
